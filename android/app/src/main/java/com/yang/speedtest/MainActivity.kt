@@ -3,6 +3,9 @@ package com.yang.speedtest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -61,11 +64,22 @@ class MainActivity : Activity() {
 
     // 工具页
     private lateinit var netTv: TextView
-    // 三网延迟：key -> (数值, 抖动/最低小字, 「最快」徽章)
-    private val carrierViews = mutableMapOf<String, Triple<TextView, TextView, TextView>>()
+    // 三网延迟行控件：方式标注（TCPing/官网）、数值、抖动/最低小字、「最快」徽章
+    private class CarrierRow(
+        val method: TextView, val value: TextView, val sub: TextView, val badge: TextView
+    )
+    private val carrierViews = mutableMapOf<String, CarrierRow>()
     private lateinit var carrierVerdictTv: TextView
     private lateinit var carrierBtn: android.widget.Button
     @Volatile private var carrierRunning = false
+
+    // 检查更新
+    private lateinit var updateStatusTv: TextView
+    private lateinit var updateBtn: android.widget.Button
+    private lateinit var downloadBtn: android.widget.Button
+    @Volatile private var updateRunning = false
+    private var pendingRelease: Updater.Release? = null
+    private var pendingApk: java.io.File? = null
 
     @Volatile private var running = false
     private var done = false
@@ -503,9 +517,10 @@ class MainActivity : Activity() {
             row.addView(Ui.body(this, c.name, 16f).apply {
                 setTypeface(typeface, android.graphics.Typeface.BOLD)
             })
-            row.addView(Ui.sub(this, "  ${c.nodeLabel}").apply {
+            val methodTv = Ui.sub(this, "  ${c.nodeLabel}").apply {
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            })
+            }
+            row.addView(methodTv)
             val badge = Ui.label(this, "最快", Color.WHITE).apply {
                 background = GradientDrawable().apply {
                     setColor(Ui.ACCENT)
@@ -529,7 +544,7 @@ class MainActivity : Activity() {
             valueCol.addView(value)
             valueCol.addView(sub)
             row.addView(valueCol)
-            carrierViews[c.key] = Triple(value, sub, badge)
+            carrierViews[c.key] = CarrierRow(methodTv, value, sub, badge)
             carrierCard.addView(row)
         }
         carrierVerdictTv = Ui.body(this, "", 14f, Ui.DEEP).apply {
@@ -538,7 +553,7 @@ class MainActivity : Activity() {
             setPadding(0, Ui.dp(this@MainActivity, 4), 0, 0)
         }
         carrierCard.addView(carrierVerdictTv)
-        carrierCard.addView(Ui.sub(this, "测的是到三网官网的 HTTPS 往返延迟，不是 ICMP ping；官网多走 CDN，看相对快慢就行。开了代理测的是代理那条路。完整测速也会自动带上三网延迟。").apply {
+        carrierCard.addView(Ui.sub(this, "电信/移动优先测广东 TCPing 地址（花瓣测速清单，地址可能失效，测不通自动改测官网）；联通测官网 HTTPS 往返。都不是 ICMP ping，看相对快慢就行。开了代理测的可能是代理那条路。完整测速也会自动带上三网延迟。").apply {
             setPadding(0, Ui.dp(this@MainActivity, 4), 0, 0)
         })
         carrierBtn = Ui.button(this, "单独测三网").apply {
@@ -550,6 +565,40 @@ class MainActivity : Activity() {
         Ui.pressSpring(carrierBtn)
         carrierCard.addView(carrierBtn)
         root.addView(carrierCard); entrance.add(carrierCard)
+
+        // 检查更新卡：查 GitHub 最新 Release，有新版下载后调系统安装器
+        root.addView(Ui.spacer(this, 12))
+        val updateCard = Ui.card(this)
+        val updateLabRow = Ui.row(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        updateLabRow.addView(Ui.dot(this, Ui.ORANGE))
+        updateLabRow.addView(Ui.label(this, "检查更新"))
+        updateCard.addView(updateLabRow)
+        val (curName, curCode) = Updater.currentVersion(this)
+        updateCard.addView(Ui.body(this, "当前版本 $curName（v$curCode）", 15f).apply {
+            setPadding(0, Ui.dp(this@MainActivity, 4), 0, 0)
+        })
+        updateStatusTv = Ui.sub(this, "新版发布在 GitHub，点下面检查，不用再手动重装。").apply {
+            setPadding(0, Ui.dp(this@MainActivity, 4), 0, 0)
+        }
+        updateCard.addView(updateStatusTv)
+        downloadBtn = Ui.button(this, "下载安装", primary = true).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@MainActivity, 10) }
+            visibility = View.GONE
+            setOnClickListener { onDownloadInstall() }
+        }
+        Ui.pressSpring(downloadBtn)
+        updateCard.addView(downloadBtn)
+        updateBtn = Ui.button(this, "检查更新").apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = Ui.dp(this@MainActivity, 10) }
+            setOnClickListener { startCheckUpdate() }
+        }
+        Ui.pressSpring(updateBtn)
+        updateCard.addView(updateBtn)
+        root.addView(updateCard); entrance.add(updateCard)
 
         entrance.forEachIndexed { i, v -> Ui.springIn(v, i * 65L) }
         return ScrollView(this).apply {
@@ -874,21 +923,25 @@ class MainActivity : Activity() {
     }
 
     private fun resetCarrierCard() {
-        for ((v, sub, badge) in carrierViews.values) {
-            v.text = "—"; v.setTextColor(Ui.TEXT)
-            sub.text = ""
-            badge.visibility = View.GONE
+        for (c in Engine.CARRIERS) {
+            val r = carrierViews[c.key] ?: continue
+            r.method.text = "  ${c.nodeLabel}"
+            r.value.text = "—"; r.value.setTextColor(Ui.TEXT)
+            r.sub.text = ""
+            r.badge.visibility = View.GONE
         }
         carrierVerdictTv.visibility = View.GONE
     }
 
     private fun showCarrierResult(key: String, res: Engine.CarrierResult) {
-        val (v, sub, _) = carrierViews[key] ?: return
+        val r = carrierViews[key] ?: return
+        // 标注实际用的方式：TCPing·广州电信 / 官网 / 官网（TCPing不通）
+        if (res.method.isNotEmpty()) r.method.text = "  ${res.method}"
         if (res.median < 0) {
-            v.text = "测不了"; sub.text = ""
+            r.value.text = "测不了"; r.sub.text = ""
         } else {
-            v.text = "${fmt(res.median)} ms"
-            sub.text = "抖动 ${fmt(res.jitter)} · 最低 ${fmt(res.min)}"
+            r.value.text = "${fmt(res.median)} ms"
+            r.sub.text = "抖动 ${fmt(res.jitter)} · 最低 ${fmt(res.min)}"
         }
     }
 
@@ -903,9 +956,9 @@ class MainActivity : Activity() {
         }
         val fastest = valid.minByOrNull { it.second }!!
         val slowest = valid.maxByOrNull { it.second }!!
-        carrierViews[fastest.first.key]?.let { (v, _, badge) ->
-            v.setTextColor(Ui.ACCENT)
-            badge.visibility = View.VISIBLE
+        carrierViews[fastest.first.key]?.let { r ->
+            r.value.setTextColor(Ui.ACCENT)
+            r.badge.visibility = View.VISIBLE
         }
         carrierVerdictTv.text = if (valid.size == 1) {
             "只有${fastest.first.name}测到了，延迟 ${fmt(fastest.second)} ms。"
@@ -944,6 +997,112 @@ class MainActivity : Activity() {
                 }
             }
         }.start()
+    }
+
+    // ---------- 检查更新（GitHub Release） ----------
+
+    private fun startCheckUpdate() {
+        if (updateRunning) return
+        updateRunning = true
+        updateBtn.isEnabled = false; updateBtn.alpha = 0.5f
+        updateBtn.text = "检查中…"
+        downloadBtn.visibility = View.GONE
+        pendingRelease = null; pendingApk = null
+        updateStatusTv.text = "正在查 GitHub 最新版本…"
+        Thread {
+            try {
+                val rel = Updater.fetchLatest()
+                val (curName, _) = Updater.currentVersion(this)
+                ui {
+                    if (Updater.compareVersions(rel.version, curName) > 0) {
+                        pendingRelease = rel
+                        val notes = rel.notes.ifEmpty { "（无更新说明）" }
+                            .let { if (it.length > 500) it.take(500) + "…" else it }
+                        updateStatusTv.text = "发现新版 ${rel.tag}（当前 $curName）\n$notes"
+                        downloadBtn.text = if (rel.apkUrl.isEmpty()) "新版暂无安装包" else "下载安装 ${rel.tag}"
+                        downloadBtn.isEnabled = rel.apkUrl.isNotEmpty()
+                        downloadBtn.visibility = View.VISIBLE
+                    } else {
+                        updateStatusTv.text = "已是最新版本（当前 $curName，GitHub 最新 ${rel.tag}）。"
+                    }
+                }
+            } catch (_: Exception) {
+                ui { updateStatusTv.text = "检查失败，可能是网络问题，稍后再试。" }
+            } finally {
+                ui {
+                    updateRunning = false
+                    updateBtn.isEnabled = true; updateBtn.alpha = 1f
+                    updateBtn.text = "检查更新"
+                }
+            }
+        }.start()
+    }
+
+    /** 下载安装：已下好就直接装；没下好先下载，进度显示在状态行 */
+    private fun onDownloadInstall() {
+        val rel = pendingRelease ?: return
+        pendingApk?.takeIf { it.exists() && it.length() > 0 }?.let {
+            installApk(it); return
+        }
+        if (updateRunning) return
+        updateRunning = true
+        downloadBtn.isEnabled = false; downloadBtn.alpha = 0.5f
+        updateStatusTv.text = "正在下载 ${rel.tag}…"
+        Thread {
+            try {
+                val file = Updater.downloadApk(this, rel) { pct ->
+                    ui {
+                        updateStatusTv.text = if (pct >= 0)
+                            "正在下载 ${rel.tag}… $pct%" else "正在下载 ${rel.tag}…"
+                    }
+                }
+                ui {
+                    pendingApk = file
+                    downloadBtn.text = "安装 ${rel.tag}"
+                    updateStatusTv.text = "下载完成，点「安装」覆盖升级，历史记录保留。"
+                    installApk(file)
+                }
+            } catch (_: Exception) {
+                ui { updateStatusTv.text = "下载失败，可能是网络问题，稍后再试。" }
+            } finally {
+                ui {
+                    updateRunning = false
+                    downloadBtn.isEnabled = true; downloadBtn.alpha = 1f
+                }
+            }
+        }.start()
+    }
+
+    /**
+     * 调系统安装器。首次需允许「未知来源安装」：没权限就引导去
+     * 系统设置打开，回来再点「安装」即可（包已下好，不用重下）。
+     */
+    private fun installApk(file: java.io.File) {
+        if (!packageManager.canRequestPackageInstalls()) {
+            updateStatusTv.text =
+                "首次更新需允许安装未知来源应用：已为你打开系统设置，打开「允许」后回来再点「安装」。"
+            try {
+                startActivity(
+                    Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:$packageName")
+                    )
+                )
+            } catch (_: Exception) {
+                updateStatusTv.text = "请到系统设置里允许本应用「安装未知来源应用」，再回来点「安装」。"
+            }
+            return
+        }
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(Updater.apkUri(this@MainActivity, file),
+                    "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+        } catch (_: Exception) {
+            updateStatusTv.text = "打开安装器失败，稍后再试。"
+        }
     }
 
     private fun stopTest() {

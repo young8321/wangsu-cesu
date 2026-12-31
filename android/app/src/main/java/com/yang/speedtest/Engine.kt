@@ -2,6 +2,8 @@ package com.yang.speedtest
 
 import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URL
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -15,7 +17,8 @@ import kotlin.math.abs
  * （anycast 就近，唯一有上传端点）、unpkg CDN、Vultr 新加坡/东京/首尔、
  * Hetzner/OVH 新加坡测速文件。下载/延迟先探测各节点延迟，自动选最低的；
  * 上传无国内公开端点，固定走 Cloudflare（境外），界面如实标注。
- * 三网延迟测到电信/联通/移动官网的 HTTPS 往返（与网页版一致）。
+ * 三网延迟：电信/移动优先测广东花瓣 TCPing 地址（TCP 连接计时），
+ * 测不通自动回退官网 HTTPS 往返；联通无广东地址，测官网。
  */
 object Engine {
 
@@ -130,7 +133,7 @@ object Engine {
         c.connectTimeout = 8000
         c.readTimeout = 15000
         c.useCaches = false
-        c.setRequestProperty("User-Agent", "YangSpeedTest/3.8 (Android)")
+        c.setRequestProperty("User-Agent", "YangSpeedTest/3.9 (Android)")
         // 下载静态大文件时不要发 Cache-Control: no-cache：会逼 CDN 回源/
         // 重新校验，边缘缓存明明能跑满却被拖慢。探测/延迟才需要防缓存。
         if (noCache) c.setRequestProperty("Cache-Control", "no-cache")
@@ -440,25 +443,99 @@ object Engine {
     }
 
     // ---------- 三网延迟 ----------
-    // 与网页版一致：测到电信/联通/移动官网的 HTTPS 往返延迟（取官网
-    // favicon 小文件），预热建连后多采样、复用连接，报中位/抖动/最低。
-    // 这不是 ICMP ping，官网多走 CDN，数值看相对快慢。
+    // 电信/移动优先测广东花瓣 TCPing 地址（华为云 CDN 节点，域名:80，
+    // NodeSeek 2026-12-29 分享清单，双栈但有效期不确定）：TCP 连接计时，
+    // 更接近真实往返延迟。地址失效/测不通自动回退官网 HTTPS 往返
+    // （取官网 favicon 小文件，预热建连后多采样、复用连接）。
+    // 联通清单里没有广东地址，保持官网方式。都不是 ICMP ping，
+    // 数值看相对快慢；界面标注每家实际用的方式。
+
+    /** TCPing 候选地址：显示名 + 域名（端口固定 80） */
+    data class TcpTarget(val label: String, val host: String)
 
     data class Carrier(
         val key: String,
         val name: String,
+        /** 工具页行内标注：计划用的方式/节点 */
         val nodeLabel: String,
-        val url: String
+        /** 官网 HTTPS 回退地址 */
+        val url: String,
+        /** TCPing 候选（按顺序试，第一个测通就用；空=只测官网） */
+        val tcpTargets: List<TcpTarget> = emptyList()
     )
 
-    /** 三网结果：中位/抖动/最低（ms），测不了时全为 -1 */
-    data class CarrierResult(val median: Double, val jitter: Double, val min: Double)
+    /**
+     * 三网结果：中位/抖动/最低（ms），测不了时全为 -1；
+     * method 为实际用的方式标注（如「TCPing·广州电信」「官网」）。
+     */
+    data class CarrierResult(
+        val median: Double,
+        val jitter: Double,
+        val min: Double,
+        val method: String = ""
+    )
 
     val CARRIERS = listOf(
-        Carrier("ct", "电信", "官网 189.cn", "https://www.189.cn/favicon.ico"),
+        Carrier(
+            "ct", "电信", "TCPing·广州电信", "https://www.189.cn/favicon.ico",
+            listOf(TcpTarget("广州电信", "all-1ff061dc56a8a7a94760e113ae7dcbd5.cc.cdnhwc5.com"))
+        ),
         Carrier("cu", "联通", "官网 10010.com", "https://www.10010.com/favicon.ico"),
-        Carrier("cm", "移动", "官网 10086.cn", "https://www.10086.cn/favicon.ico")
+        Carrier(
+            "cm", "移动", "TCPing·广州移动", "https://www.10086.cn/favicon.ico",
+            listOf(
+                TcpTarget("广州移动", "all-b0eb1dc7028f052fdac4c3f193e046e1.cc.cdnhwc5.com"),
+                TcpTarget("东莞移动", "all-eaf8f8c092ad041bbe7a24e2f331794c.cc.cdnhwc5.com")
+            )
+        )
     )
+
+    /** 采样统计：中位/抖动/最低 */
+    private fun statsOf(times: List<Double>): Triple<Double, Double, Double> {
+        val sorted = times.sorted()
+        val median = if (sorted.size % 2 == 1) sorted[sorted.size / 2]
+        else (sorted[sorted.size / 2 - 1] + sorted[sorted.size / 2]) / 2
+        var jitter = 0.0
+        if (times.size > 1) {
+            var sum = 0.0
+            for (i in 1 until times.size) sum += abs(times[i] - times[i - 1])
+            jitter = sum / (times.size - 1)
+        }
+        return Triple(median, jitter, sorted.first())
+    }
+
+    /** 单次 TCP 连接计时（ms）：连上即断，不发数据；失败返回 null。 */
+    private fun tcpSample(host: String, timeoutMs: Int = 2000): Double? {
+        val start = System.nanoTime()
+        return try {
+            Socket().use { it.connect(InetSocketAddress(host, 80), timeoutMs) }
+            (System.nanoTime() - start) / 1_000_000.0
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * 测单个 TCPing 地址：预热 1 次（DNS 解析不计入）+ 采样 7 次。
+     * 前 3 次全失败判定地址不通、立即返回 null 走回退，不拖时间；
+     * 成功样本不足 3 个也算不通。
+     */
+    private fun tcpLatency(t: TcpTarget): CarrierResult? {
+        if (cancelled) return null
+        tcpSample(t.host) // 预热：DNS + 首连不计入
+        val times = mutableListOf<Double>()
+        var failures = 0
+        repeat(7) {
+            if (cancelled) return@repeat
+            val s = tcpSample(t.host)
+            if (s != null) times.add(s) else failures++
+            if (times.isEmpty() && failures >= 3) return null
+            try { Thread.sleep(80) } catch (_: Exception) {}
+        }
+        if (times.size < 3) return null
+        val (median, jitter, min) = statsOf(times)
+        return CarrierResult(median, jitter, min, "TCPing·${t.label}")
+    }
 
     /** 单次 HTTPS 往返计时（ms）：读完小响应体、不 disconnect 以复用连接；失败返回 null。 */
     private fun carrierSample(url: String): Double? {
@@ -488,11 +565,19 @@ object Engine {
         }
     }
 
-    /** 测单个运营商：预热 1 次（建连/TLS 不计入）+ 采样 7 次，报中位/抖动/最低。 */
+    /**
+     * 测单个运营商：先按顺序试 TCPing 候选（电信广州、移动广州→东莞），
+     * 测通就用；全不通回退官网 HTTPS（预热 1 次 + 采样 7 次）。
+     * 回退必须可靠：TCPing 地址失效不能让三网测不出来。
+     */
     fun carrierLatency(c: Carrier): CarrierResult {
         val fail = CarrierResult(-1.0, -1.0, -1.0)
         if (cancelled) return fail
-        carrierSample(c.url) // 预热
+        for (t in c.tcpTargets) {
+            tcpLatency(t)?.let { return it }
+            if (cancelled) return fail
+        }
+        carrierSample(c.url) // 预热：建连/TLS 不计入
         val times = mutableListOf<Double>()
         repeat(7) {
             if (cancelled) return@repeat
@@ -500,16 +585,9 @@ object Engine {
             try { Thread.sleep(80) } catch (_: Exception) {}
         }
         if (times.size < 3) return fail
-        val sorted = times.sorted()
-        val median = if (sorted.size % 2 == 1) sorted[sorted.size / 2]
-        else (sorted[sorted.size / 2 - 1] + sorted[sorted.size / 2]) / 2
-        var jitter = 0.0
-        if (times.size > 1) {
-            var sum = 0.0
-            for (i in 1 until times.size) sum += abs(times[i] - times[i - 1])
-            jitter = sum / (times.size - 1)
-        }
-        return CarrierResult(median, jitter, sorted.first())
+        val (median, jitter, min) = statsOf(times)
+        val method = if (c.tcpTargets.isEmpty()) "官网" else "官网（TCPing不通）"
+        return CarrierResult(median, jitter, min, method)
     }
 
     /**
@@ -524,7 +602,8 @@ object Engine {
         pool.shutdown()
         val out = mutableMapOf<String, CarrierResult>()
         for ((c, f) in futures) {
-            val r = try { f.get(30, TimeUnit.SECONDS) }
+            // TCPing 失败再回退官网最坏要多花十几秒，等待上限放宽到 60 秒
+            val r = try { f.get(60, TimeUnit.SECONDS) }
             catch (_: Exception) { CarrierResult(-1.0, -1.0, -1.0) }
             out[c.key] = r
             onResult(c, r)
